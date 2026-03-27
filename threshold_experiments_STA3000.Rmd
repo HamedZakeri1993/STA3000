@@ -1,0 +1,747 @@
+# Overview
+
+## What this document does
+
+This document studies how the three methods: Knockoff, Knockoff+, and BHq, respond as the nominal FDR threshold $q$ becomes more or less stringent. The paper fixes $q = 0.20$ throughout. Here we vary $q$ across a grid and pair it with a secondary dimension:
+
+| Experiment | $q$ paired with    | Fixed             |
+|------------|--------------------|-------------------|
+| 1          | Correlation $\rho$ | $k=30$, $A=3.5$   |
+| 2          | Amplitude $A$      | $k=30$, $\rho=0$  |
+| 3          | Sparsity $k$       | $A=3.5$, $\rho=0$ |
+
+# Cell 1 — Packages
+
+Installs any missing packages and loads all required libraries. Run once at the start of every session.
+
+```{r}
+needed <- c("knockoff", "doParallel", "foreach", "ggplot2", "gridExtra")
+new_pk <- needed[!needed %in% rownames(installed.packages())]
+if (length(new_pk) > 0) install.packages(new_pk)
+
+library(knockoff)
+library(doParallel)
+library(foreach)
+library(ggplot2)
+library(gridExtra)
+
+print("All packages loaded.")
+```
+
+------------------------------------------------------------------------
+
+# Cell 2 — Settings
+
+Defines every constant used across all experiments. **This is the only cell to edit when scaling up.**
+
+The $q$ grid is free, adding more values costs nothing. The secondary grids (one per experiment) each have 4 representative values that span the range of interest.
+
+```{r}
+# ── Threshold grid — free to make as dense as we like ────────────────────────
+Q_GRID <- c(0.03, 0.05, 0.10, 0.15, 0.20)
+
+# ── Secondary grids — 4 representative values per experiment ─────────────────
+RHO_GRID <- c(0, 0.3, 0.6, 0.8)       # Experiment 1: feature correlation
+AMP_GRID <- c(2.5, 3.0, 3.5, 4.5)     # Experiment 2: signal amplitude
+K_GRID   <- c(10, 50, 100, 150)       # Experiment 3: sparsity level
+
+# ── Baseline values (used when a dimension is NOT being varied) ───────────────
+K_BASE   <- 30L   # k fixed in Experiments 1 and 2
+AMP_BASE <- 3.5   # A fixed in Experiments 1 and 3
+RHO_BASE <- 0     # rho fixed in Experiments 2 and 3
+
+# ── Simulation constants — match Section 3.3.1 of the paper ──────────────────
+N_OBS     <- 3000L  # n: observations
+P_VARS    <- 1000L  # p: predictors
+N_TRIALS  <- 50L    # replications per grid point
+N_WORKERS <- 7L     # cores: 7 out of 8 physical (1 kept free for OS)
+
+set.seed(2015L)
+
+cat(sprintf("q grid   : %s\n", paste(Q_GRID,   collapse=", ")))
+cat(sprintf("rho grid : %s\n", paste(RHO_GRID, collapse=", ")))
+cat(sprintf("A grid   : %s\n", paste(AMP_GRID, collapse=", ")))
+cat(sprintf("k grid   : %s\n", paste(K_GRID,   collapse=", ")))
+cat(sprintf("Trials   : %d per grid point\n", N_TRIALS))
+cat(sprintf("Workers  : %d / 8 cores\n", N_WORKERS))
+cat(sprintf("Est. time per experiment : ~%.0f min\n", 4*12))
+```
+
+------------------------------------------------------------------------
+
+# Cell 3 — Helper functions
+
+Defines four functions used by every experiment. The structure is identical to the stress-test experiments for full consistency. The key addition is `run_trial()` which loops over the $q$ grid internally — making $q$ variation free at the cost of no extra computation.
+
+```{r}
+# ── make_data ─────────────────────────────────────────────────────────────────
+# rho=0 : i.i.d. N(0,1) columns, normalised (fastest).
+# rho>0 : AR(1) rows from N(0, Sigma_rho), Sigma_rho[i,j] = rho^|i-j|,
+#          matching the correlation structure of Section 3.3.2 of the paper.
+make_data <- function(n, p, k, amplitude, rho=0) {
+
+  if (rho == 0) {
+    X <- matrix(rnorm(n * p), n, p)
+  } else {
+    idx   <- 0:(p-1)
+    Sigma <- rho^abs(outer(idx, idx, "-"))   # Toeplitz covariance
+    L     <- chol(Sigma)                     # Cholesky factorisation
+    X     <- matrix(rnorm(n * p), n, p) %*% L
+  }
+
+  # Normalise columns to unit L2 norm (Section 3.3.1 requirement)
+  X <- scale(X, center=FALSE, scale=sqrt(colSums(X^2)))
+
+  active       <- sample.int(p, k)
+  beta         <- numeric(p)
+  beta[active] <- amplitude * sample(c(-1, 1), k, replace=TRUE)
+  y            <- drop(X %*% beta) + rnorm(n)
+
+  list(X=X, y=y, beta=beta)
+}
+
+# ── fdp_power ─────────────────────────────────────────────────────────────────
+# FDP   = false selections / max(1, total selections)
+# Power = true  selections / k
+# [[ ]] used throughout to prevent R name mangling in c() output.
+fdp_power <- function(selected, beta, k) {
+  if (length(selected) == 0) return(c(fdp=0, power=0))
+  hits <- sum(beta[selected] != 0)
+  c(fdp   = (length(selected) - hits) / max(1, length(selected)),
+    power = hits / k)
+}
+
+# ── bhq_select ────────────────────────────────────────────────────────────────
+# Benjamini-Hochberg on OLS p-values. Valid because n=3000 > p=1000.
+bhq_select <- function(X, y, q) {
+  p      <- ncol(X)
+  fit    <- lm.fit(X, y)
+  sigma  <- sqrt(sum(fit$residuals^2) / (nrow(X) - p))
+  se     <- sigma * sqrt(diag(solve(crossprod(X))))
+  pvals  <- 2 * pt(abs(fit$coefficients / se),
+                   df=nrow(X)-p, lower.tail=FALSE)
+  ord    <- order(pvals)
+  k_star <- max(c(0L, which(pvals[ord] <= seq_len(p) * q / p)))
+  if (k_star == 0) return(integer(0))
+  sort(ord[seq_len(k_star)])
+}
+
+# ── run_trial ─────────────────────────────────────────────────────────────────
+# THE KEY FUNCTION for the threshold study.
+#
+# Runs one complete trial and returns FDP + Power for every (method x q)
+# combination in a single named vector.
+#
+# How q is made free:
+#   Step 1: construct knockoffs ONCE  -> X_tilde
+#   Step 2: compute W statistics ONCE -> W  (the expensive LASSO step)
+#   Step 3: apply knockoff.threshold(W, fdr=q) for each q in Q_GRID  -> free
+#   Step 4: apply BHq(q) for each q in Q_GRID                        -> free
+#
+
+run_trial <- function(n, p, k, amplitude, rho, q_grid) {
+
+  d <- make_data(n, p, k, amplitude, rho)
+
+
+  tryCatch({
+
+    # create.fixed returns a list with components X, Xk, y
+    # Xk is the knockoff matrix — extract it before passing to stat functions
+    ko_obj  <- suppressWarnings(create.fixed(d$X))
+    # Step 1: build knockoffs once
+    X_tilde <- ko_obj$Xk
+    # Step 2: compute W statistics once — the expensive LASSO step
+    # W_j = max(lambda_j^(X), lambda_j^(X_tilde)) * sign(lambda_j^(X) - lambda_j^(X_tilde))
+    # W_j > 0: X_j entered the LASSO before its knockoff -> signal evidence
+    W <- stat.glmnet_lambdasmax(d$X, X_tilde, d$y)
+
+    # Steps 3-4: loop over q grid — essentially free
+    out <- c()
+    for (q in q_grid) {
+
+      # Knockoff (offset=0): approximate FDR control
+      sel_ko  <- which(W >= knockoff.threshold(W, fdr=q, offset=0))
+
+      # Knockoff+ (offset=1): exact finite-sample FDR <= q guarantee
+      sel_kop <- which(W >= knockoff.threshold(W, fdr=q, offset=1))
+
+      # BHq: Benjamini-Hochberg on OLS p-values at level q
+      sel_bhq <- bhq_select(d$X, d$y, q)
+
+      m1 <- fdp_power(sel_ko,  d$beta, k)
+      m2 <- fdp_power(sel_kop, d$beta, k)
+      m3 <- fdp_power(sel_bhq, d$beta, k)
+
+      # Tag each output with its q value so we can index it after rbind
+      tag <- sprintf("q%.2f", q)
+      out <- c(out,
+        setNames(m1[["fdp"]],   paste0("ko_fdp_",  tag)),
+        setNames(m1[["power"]], paste0("ko_pow_",  tag)),
+        setNames(m2[["fdp"]],   paste0("kop_fdp_", tag)),
+        setNames(m2[["power"]], paste0("kop_pow_", tag)),
+        setNames(m3[["fdp"]],   paste0("bhq_fdp_", tag)),
+        setNames(m3[["power"]], paste0("bhq_pow_", tag))
+      )
+    }
+    out
+
+  }, error=function(e) rep(NA_real_, length(q_grid) * 6))
+}
+
+print("Helper functions defined.")
+```
+
+------------------------------------------------------------------------
+
+# Cell 4 — Single-trial test: Experiment 1 (q x rho)
+
+Runs one trial at ($\rho=0.3$) and prints FDP and Power for every method × q combination. Confirms the q-loop output format is correct.
+
+**Expected:** FDP should increase with $q$ for all methods (looser threshold allows more discoveries including false ones). Power should also increase.
+
+```{r}
+cat("=== Test 1: rho=0.3, k=30, A=3.5 ===\n\n")
+set.seed(42)
+
+t1 <- tryCatch(
+  run_trial(N_OBS, P_VARS, K_BASE, AMP_BASE, rho=0.3, q_grid=Q_GRID),
+  error=function(e){ cat("FAILED:", conditionMessage(e), "\n"); NULL }
+)
+
+if (!is.null(t1) && !any(is.na(t1))) {
+  cat(sprintf("%-14s  %s\n", "Method/Metric",
+              paste(sprintf("q=%.2f", Q_GRID), collapse="   ")))
+  cat(strrep("-", 65), "\n")
+  for (method in c("ko","kop","bhq")) {
+    for (metric in c("fdp","pow")) {
+      vals <- sapply(Q_GRID, function(q)
+        t1[[paste0(method,"_",metric,"_q",sprintf("%.2f",q))]])
+      cat(sprintf("%-14s  %s\n",
+                  paste0(method,"_",metric),
+                  paste(sprintf("%.3f", vals), collapse="     ")))
+    }
+  }
+  # Only truly fail if every method and q combination returns zero power
+  if (all(sapply(Q_GRID, function(q)
+        t1[[paste0("ko_pow_q",sprintf("%.2f",q))]] == 0 &
+        t1[[paste0("kop_pow_q",sprintf("%.2f",q))]] == 0 &
+        t1[[paste0("bhq_pow_q",sprintf("%.2f",q))]] == 0))) {
+    cat("\nAll methods have zero power — construction may have failed.\n")
+    cat("Test 1 FAILED.\n")
+  } else {
+    cat("\nTest 1 PASSED.\n")
+  }
+} else {
+  cat("Test 1 FAILED — share the error above.\n")
+}
+```
+
+------------------------------------------------------------------------
+
+# Cell 5 — Single-trial test: Experiment 2 (q x A)
+
+Runs one trial at ($A=2.5$, weak signal) and prints all method × q combinations. Confirms the amplitude path works.
+
+**Expected:** Lower power overall than Test 1 due to weak signal. Power should still increase with $q$.
+
+```{r}
+cat("=== Test 2: A=2.5, k=30, rho=0 ===\n\n")
+set.seed(99)
+
+t2 <- tryCatch(
+  run_trial(N_OBS, P_VARS, K_BASE, amplitude=2.5, rho=RHO_BASE, q_grid=Q_GRID),
+  error=function(e){ cat("FAILED:", conditionMessage(e), "\n"); NULL }
+)
+
+if (!is.null(t2) && !any(is.na(t2))) {
+  cat(sprintf("%-14s  %s\n", "Method/Metric",
+              paste(sprintf("q=%.2f", Q_GRID), collapse="   ")))
+  cat(strrep("-", 65), "\n")
+  for (method in c("ko","kop","bhq")) {
+    for (metric in c("fdp","pow")) {
+      vals <- sapply(Q_GRID, function(q)
+        t2[[paste0(method,"_",metric,"_q",sprintf("%.2f",q))]])
+      cat(sprintf("%-14s  %s\n",
+                  paste0(method,"_",metric),
+                  paste(sprintf("%.3f", vals), collapse="     ")))
+    }
+  }
+  if (all(sapply(Q_GRID, function(q)
+        t2[[paste0("ko_pow_q",sprintf("%.2f",q))]] == 0 &
+        t2[[paste0("kop_pow_q",sprintf("%.2f",q))]] == 0 &
+        t2[[paste0("bhq_pow_q",sprintf("%.2f",q))]] == 0))) {
+    cat("\nAll methods have zero power — construction may have failed.\n")
+    cat("Test 2 FAILED.\n")
+  } else {
+    cat("\nTest 2 PASSED.\n")
+  }
+} else {
+  cat("Test 2 FAILED — share the error above.\n")
+}
+```
+
+------------------------------------------------------------------------
+
+# Cell 6 — Single-trial test: Experiment 3 (q x k)
+
+Runs one trial at ($k=150$, many signals) and prints all method × q combinations. Confirms the high-sparsity path works.
+
+**Expected:** Low power due to many signals competing.
+
+```{r}
+cat("=== Test 3: k=150, A=3.5, rho=0 ===\n\n")
+set.seed(99)
+
+t3 <- tryCatch(
+  run_trial(N_OBS, P_VARS, k=150L, AMP_BASE, rho=RHO_BASE, q_grid=Q_GRID),
+  error=function(e){ cat("FAILED:", conditionMessage(e), "\n"); NULL }
+)
+
+if (!is.null(t3) && !any(is.na(t3))) {
+  cat(sprintf("%-14s  %s\n", "Method/Metric",
+              paste(sprintf("q=%.2f", Q_GRID), collapse="   ")))
+  cat(strrep("-", 65), "\n")
+  for (method in c("ko","kop","bhq")) {
+    for (metric in c("fdp","pow")) {
+      vals <- sapply(Q_GRID, function(q)
+        t3[[paste0(method,"_",metric,"_q",sprintf("%.2f",q))]])
+      cat(sprintf("%-14s  %s\n",
+                  paste0(method,"_",metric),
+                  paste(sprintf("%.3f", vals), collapse="     ")))
+    }
+  }
+  if (all(sapply(Q_GRID, function(q)
+        t3[[paste0("ko_pow_q",sprintf("%.2f",q))]] == 0 &
+        t3[[paste0("kop_pow_q",sprintf("%.2f",q))]] == 0 &
+        t3[[paste0("bhq_pow_q",sprintf("%.2f",q))]] == 0))) {
+    cat("\nAll methods have zero power — construction may have failed.\n")
+    cat("Test 3 FAILED.\n")
+  } else {
+    cat("\nTest 3 PASSED.\n")
+  }
+} else {
+  cat("Test 3 FAILED — share the error above.\n")
+}
+```
+
+------------------------------------------------------------------------
+
+# Cell 7 — Structure check (4 grid points, 1 trial each)
+
+Loops over all 4 secondary grid values of Experiment 1 using one trial each and the full Q_GRID. Confirms the loop structure, parameter routing, and output format are all correct before the parallel run.
+
+**Only proceed to Cells 8–10 after this prints STRUCTURE CHECK PASSED.**
+
+```{r}
+cat("=== Structure check: Experiment 1, 1 trial per rho value ===\n\n")
+
+struct_res <- vector("list", length(RHO_GRID))
+
+for (i in seq_along(RHO_GRID)) {
+  rho <- RHO_GRID[i]
+
+  res <- tryCatch(
+    run_trial(N_OBS, P_VARS, K_BASE, AMP_BASE, rho=rho, q_grid=Q_GRID),
+    error=function(e){
+      cat(sprintf("FAILED rho=%.1f: %s\n", rho, conditionMessage(e)))
+      NULL
+    }
+  )
+
+  struct_res[[i]] <- res
+
+  if (!is.null(res)) {
+    # Print FDP row for each q to confirm output structure
+    fdp_vals <- sapply(Q_GRID, function(q)
+      res[[paste0("ko_fdp_q", sprintf("%.2f", q))]])
+    pow_vals <- sapply(Q_GRID, function(q)
+      res[[paste0("ko_pow_q", sprintf("%.2f", q))]])
+    cat(sprintf("rho=%.1f  KO fdp: %s\n", rho,
+                paste(sprintf("%.3f", fdp_vals), collapse=" ")))
+    cat(sprintf("         KO pow: %s\n",
+                paste(sprintf("%.3f", pow_vals), collapse=" ")))
+  }
+}
+
+# Gate: only fail if cells are missing or contain NAs
+n_ok <- sum(!sapply(struct_res, is.null))
+n_na <- sum(sapply(struct_res, function(r) !is.null(r) && any(is.na(r))))
+
+cat(sprintf("\nCells completed : %d / %d\n", n_ok, length(RHO_GRID)))
+cat(sprintf("Cells with NAs  : %d\n", n_na))
+
+if (n_ok == length(RHO_GRID) && n_na == 0) {
+  cat("\nSTRUCTURE CHECK PASSED — safe to run Cells 8, 9, 10.\n")
+} else {
+  cat("\nSTRUCTURE CHECK FAILED — some cells did not complete or returned NAs.\n")
+}
+```
+
+------------------------------------------------------------------------
+
+# Cell 8 — Simulation: Experiment 1 (q × rho)
+
+Full simulation — threshold $q$ crossed with feature correlation $\rho$, with $k=30$ and $A=3.5$ fixed. The $q$ grid is applied for free inside each trial. Key question: does tightening $q$ provide proportional FDR control across all correlation levels, or does correlation undermine the guarantee?
+
+Expected runtime: **\~90 min.** Saved to `thresh_exp1_results.rds`.
+
+```{r}
+library(knockoff); library(doParallel); library(foreach)
+
+cl <- makeCluster(N_WORKERS)
+registerDoParallel(cl)
+
+cat("=== Experiment 1: q x rho  [fixed: k=30, A=3.5] ===\n")
+cat(sprintf("q   grid : %s\n", paste(Q_GRID,   collapse=", ")))
+cat(sprintf("rho grid : %s\n", paste(RHO_GRID, collapse=", ")))
+cat(sprintf("Trials   : %d | Workers: %d\n\n", N_TRIALS, N_WORKERS))
+
+res1      <- vector("list", length(RHO_GRID))
+time_log  <- numeric(0)
+exp_start <- proc.time()["elapsed"]
+
+for (i in seq_along(RHO_GRID)) {
+  rho <- RHO_GRID[i]
+  t0  <- proc.time()["elapsed"]
+
+  raw <- foreach(
+    trial     = seq_len(N_TRIALS),
+    .combine  = "rbind",
+    .packages = "knockoff",
+    .export   = c("run_trial","make_data","fdp_power",
+                  "bhq_select","N_OBS","P_VARS","Q_GRID")
+  ) %dopar% {
+    run_trial(N_OBS, P_VARS, k=30L, amplitude=3.5,
+              rho=rho, q_grid=Q_GRID)
+  }
+
+  clean      <- na.omit(raw)
+  n_failed   <- N_TRIALS - nrow(clean)
+  res1[[i]]  <- colMeans(clean)
+
+  secs     <- proc.time()["elapsed"] - t0
+  time_log <- c(time_log, secs)
+  left_min <- (mean(time_log) * (length(RHO_GRID) - i)) / 60
+  tot_min  <- (proc.time()["elapsed"] - exp_start) / 60
+
+  cat(sprintf("rho=%.1f [%d/%d]  %.0fs  elapsed=%.1fmin  left=%.1fmin  failed=%d/%d\n",
+              rho, i, length(RHO_GRID), secs, tot_min, left_min,
+              n_failed, N_TRIALS))
+}
+
+stopCluster(cl)
+saveRDS(list(results=res1, rho_grid=RHO_GRID, q_grid=Q_GRID,
+             k=K_BASE, amplitude=AMP_BASE, n_trials=N_TRIALS),
+        "thresh_exp1_results.rds")
+
+cat(sprintf("\nExp 1 done. Time: %.1f min. Saved to thresh_exp1_results.rds\n",
+            (proc.time()["elapsed"] - exp_start) / 60))
+```
+
+------------------------------------------------------------------------
+
+# Cell 9 — Simulation: Experiment 2 (q × A)
+
+**What this does:** Full simulation — threshold $q$ crossed with signal amplitude $A$, with $k=30$ and $\rho=0$ fixed. Key question: does tightening $q$ hurt power more at low amplitude, where signals are already weak?
+
+Expected runtime: **\~90 min.** Saved to `thresh_exp2_results.rds`.
+
+```{r}
+library(knockoff); library(doParallel); library(foreach)
+
+cl <- makeCluster(N_WORKERS)
+registerDoParallel(cl)
+
+cat("=== Experiment 2: q x A  [fixed: k=30, rho=0] ===\n")
+cat(sprintf("q grid : %s\n", paste(Q_GRID,   collapse=", ")))
+cat(sprintf("A grid : %s\n", paste(AMP_GRID, collapse=", ")))
+cat(sprintf("Trials : %d | Workers: %d\n\n", N_TRIALS, N_WORKERS))
+
+res2      <- vector("list", length(AMP_GRID))
+time_log  <- numeric(0)
+exp_start <- proc.time()["elapsed"]
+
+for (i in seq_along(AMP_GRID)) {
+  amp <- AMP_GRID[i]
+  t0  <- proc.time()["elapsed"]
+
+  raw <- foreach(
+    trial     = seq_len(N_TRIALS),
+    .combine  = "rbind",
+    .packages = "knockoff",
+    .export   = c("run_trial","make_data","fdp_power",
+                  "bhq_select","N_OBS","P_VARS","Q_GRID")
+  ) %dopar% {
+    run_trial(N_OBS, P_VARS, k=30L, amplitude=amp,
+              rho=0, q_grid=Q_GRID)
+  }
+
+  clean      <- na.omit(raw)
+  n_failed   <- N_TRIALS - nrow(clean)
+  res2[[i]]  <- colMeans(clean)
+
+  secs     <- proc.time()["elapsed"] - t0
+  time_log <- c(time_log, secs)
+  left_min <- (mean(time_log) * (length(AMP_GRID) - i)) / 60
+  tot_min  <- (proc.time()["elapsed"] - exp_start) / 60
+
+  cat(sprintf("A=%.1f [%d/%d]  %.0fs  elapsed=%.1fmin  left=%.1fmin  failed=%d/%d\n",
+              amp, i, length(AMP_GRID), secs, tot_min, left_min,
+              n_failed, N_TRIALS))
+}
+
+stopCluster(cl)
+saveRDS(list(results=res2, amp_grid=AMP_GRID, q_grid=Q_GRID,
+             k=K_BASE, rho=RHO_BASE, n_trials=N_TRIALS),
+        "thresh_exp2_results.rds")
+
+cat(sprintf("\nExp 2 done. Time: %.1f min. Saved to thresh_exp2_results.rds\n",
+            (proc.time()["elapsed"] - exp_start) / 60))
+```
+
+------------------------------------------------------------------------
+
+# Cell 10 — Simulation: Experiment 3 (q × k)
+
+**What this does:** Full simulation — threshold $q$ crossed with sparsity $k$, with $A=3.5$ and $\rho=0$ fixed. Key question: does the power cost of tightening $q$ grow worse as more signals compete for detection?
+
+Expected runtime: **\~90 min.** Saved to `thresh_exp3_results.rds`.
+
+```{r}
+library(knockoff); library(doParallel); library(foreach)
+
+cl <- makeCluster(N_WORKERS)
+registerDoParallel(cl)
+
+cat("=== Experiment 3: q x k  [fixed: A=3.5, rho=0] ===\n")
+cat(sprintf("q grid : %s\n", paste(Q_GRID, collapse=", ")))
+cat(sprintf("k grid : %s\n", paste(K_GRID, collapse=", ")))
+cat(sprintf("Trials : %d | Workers: %d\n\n", N_TRIALS, N_WORKERS))
+
+res3      <- vector("list", length(K_GRID))
+time_log  <- numeric(0)
+exp_start <- proc.time()["elapsed"]
+
+for (i in seq_along(K_GRID)) {
+  k  <- K_GRID[i]
+  t0 <- proc.time()["elapsed"]
+
+  raw <- foreach(
+    trial     = seq_len(N_TRIALS),
+    .combine  = "rbind",
+    .packages = "knockoff",
+    .export   = c("run_trial","make_data","fdp_power",
+                  "bhq_select","N_OBS","P_VARS","Q_GRID")
+  ) %dopar% {
+    run_trial(N_OBS, P_VARS, k=as.integer(k), amplitude=3.5,
+              rho=0, q_grid=Q_GRID)
+  }
+
+  clean      <- na.omit(raw)
+  n_failed   <- N_TRIALS - nrow(clean)
+  res3[[i]]  <- colMeans(clean)
+
+  secs     <- proc.time()["elapsed"] - t0
+  time_log <- c(time_log, secs)
+  left_min <- (mean(time_log) * (length(K_GRID) - i)) / 60
+  tot_min  <- (proc.time()["elapsed"] - exp_start) / 60
+
+  cat(sprintf("k=%3d [%d/%d]  %.0fs  elapsed=%.1fmin  left=%.1fmin  failed=%d/%d\n",
+              k, i, length(K_GRID), secs, tot_min, left_min,
+              n_failed, N_TRIALS))
+}
+
+stopCluster(cl)
+saveRDS(list(results=res3, k_grid=K_GRID, q_grid=Q_GRID,
+             amplitude=AMP_BASE, rho=RHO_BASE, n_trials=N_TRIALS),
+        "thresh_exp3_results.rds")
+
+cat(sprintf("\nExp 3 done. Time: %.1f min. Saved to thresh_exp3_results.rds\n",
+            (proc.time()["elapsed"] - exp_start) / 60))
+```
+
+------------------------------------------------------------------------
+
+# Cell 11 — Reshape results for plotting
+
+Loads whichever experiment files exist and converts them into a single tidy data frame. Can be run after just one experiment. The output has one row per (experiment, secondary value, method, q, metric).
+
+```{r}
+plot_rows <- list()
+
+# ── Experiment 1: q x rho ────────────────────────────────────────────────────
+if (file.exists("thresh_exp1_results.rds")) {
+  d <- readRDS("thresh_exp1_results.rds")
+  for (i in seq_along(d$rho_grid)) {
+    r <- d$results[[i]]
+    for (q in d$q_grid) {
+      tag <- sprintf("q%.2f", q)
+      for (m in c("ko","kop","bhq")) {
+        plot_rows[[length(plot_rows)+1]] <- data.frame(
+          experiment   = "1: q x rho",
+          sec_name     = "rho",
+          sec_val      = d$rho_grid[i],
+          sec_label    = sprintf("rho=%.2g", d$rho_grid[i]),
+          method       = c(ko="Knockoff",kop="Knockoff+",bhq="BHq")[m],
+          q            = q,
+          FDR          = r[[paste0(m,"_fdp_",tag)]],
+          Power        = r[[paste0(m,"_pow_",tag)]],
+          stringsAsFactors=FALSE)
+      }
+    }
+  }
+  cat("Loaded thresh_exp1_results.rds\n")
+}
+
+# ── Experiment 2: q x A ──────────────────────────────────────────────────────
+if (file.exists("thresh_exp2_results.rds")) {
+  d <- readRDS("thresh_exp2_results.rds")
+  for (i in seq_along(d$amp_grid)) {
+    r <- d$results[[i]]
+    for (q in d$q_grid) {
+      tag <- sprintf("q%.2f", q)
+      for (m in c("ko","kop","bhq")) {
+        plot_rows[[length(plot_rows)+1]] <- data.frame(
+          experiment   = "2: q x A",
+          sec_name     = "A",
+          sec_val      = d$amp_grid[i],
+          sec_label    = sprintf("A=%.2g",   d$amp_grid[i]),
+          method       = c(ko="Knockoff",kop="Knockoff+",bhq="BHq")[m],
+          q            = q,
+          FDR          = r[[paste0(m,"_fdp_",tag)]],
+          Power        = r[[paste0(m,"_pow_",tag)]],
+          stringsAsFactors=FALSE)
+      }
+    }
+  }
+  cat("Loaded thresh_exp2_results.rds\n")
+}
+
+# ── Experiment 3: q x k ──────────────────────────────────────────────────────
+if (file.exists("thresh_exp3_results.rds")) {
+  d <- readRDS("thresh_exp3_results.rds")
+  for (i in seq_along(d$k_grid)) {
+    r <- d$results[[i]]
+    for (q in d$q_grid) {
+      tag <- sprintf("q%.2f", q)
+      for (m in c("ko","kop","bhq")) {
+        plot_rows[[length(plot_rows)+1]] <- data.frame(
+          experiment   = "3: q x k",
+          sec_name     = "k",
+          sec_val      = d$k_grid[i],
+          sec_label    = sprintf("k=%g",     d$k_grid[i]),
+          method       = c(ko="Knockoff",kop="Knockoff+",bhq="BHq")[m],
+          q            = q,
+          FDR          = r[[paste0(m,"_fdp_",tag)]],
+          Power        = r[[paste0(m,"_pow_",tag)]],
+          stringsAsFactors=FALSE)
+      }
+    }
+  }
+  cat("Loaded thresh_exp3_results.rds\n")
+}
+
+plot_df           <- do.call(rbind, plot_rows)
+plot_df$method    <- factor(plot_df$method,
+                             levels=c("Knockoff","Knockoff+","BHq"))
+plot_df$sec_label <- factor(plot_df$sec_label,
+                             levels=unique(plot_df$sec_label[
+                               order(plot_df$sec_val)]))
+
+cat(sprintf("\nTidy data frame: %d rows x %d cols\n",
+            nrow(plot_df), ncol(plot_df)))
+```
+
+------------------------------------------------------------------------
+
+# Cell 12 — Line plots (main figures)
+
+For each experiment, produces a faceted line plot — one panel per value of the secondary variable, lines over $q$, three methods per panel. The dashed diagonal red line $y = q$ is the reference — a perfectly calibrated method would track it exactly in the FDR panel.
+
+This is the natural plot type for the threshold study since $q$ is a continuous axis and we want to see whether FDR tracks $q$ proportionally.
+
+```{r, fig.width=12, fig.height=5}
+for (exp_label in unique(plot_df$experiment)) {
+
+  df_exp   <- subset(plot_df, experiment==exp_label)
+  sec_name <- unique(df_exp$sec_name)
+
+  # Order panels by secondary variable value
+  df_exp$sec_label <- factor(df_exp$sec_label,
+                              levels=unique(df_exp$sec_label[
+                                order(df_exp$sec_val)]))
+
+  # Long format: one row per (sec_label, method, q, metric)
+  df_long <- rbind(
+    data.frame(df_exp[,c("sec_label","method","q")],
+               metric="FDR",   value=df_exp$FDR),
+    data.frame(df_exp[,c("sec_label","method","q")],
+               metric="Power", value=df_exp$Power)
+  )
+
+  # Reference line y=q shown only in FDR panel
+  # This is the ideal calibration line — FDR exactly equals q
+  ref_df <- data.frame(
+    metric = "FDR",
+    q      = Q_GRID,
+    value  = Q_GRID
+  )
+
+  p <- ggplot(df_long,
+              aes(x=q, y=value, colour=method, shape=method)) +
+    geom_line(data=ref_df, aes(x=q, y=value),
+              inherit.aes=FALSE,
+              linetype="dashed", colour="red", linewidth=0.5) +
+    geom_line(linewidth=0.8) +
+    geom_point(size=2.2) +
+    facet_grid(metric ~ sec_label, scales="free_y") +
+    scale_colour_manual(name="Method",
+                        values=c("Knockoff"="#378ADD",
+                                 "Knockoff+"="#D85A30",
+                                 "BHq"="#639922")) +
+    scale_shape_manual(name="Method",
+                       values=c("Knockoff"=16,"Knockoff+"=17,"BHq"=15)) +
+    scale_x_continuous(breaks=Q_GRID,
+                       labels=sprintf("%.2f", Q_GRID)) +
+    scale_y_continuous(labels=scales::percent_format(accuracy=1)) +
+    labs(title    = sprintf("Experiment %s", exp_label),
+         subtitle = sprintf("Nominal q on x-axis | %d trials | dashed red = y=q reference",
+                            N_TRIALS),
+         x="Nominal FDR level  q", y=NULL) +
+    theme_bw(base_size=10) +
+    theme(legend.position ="bottom",
+          strip.text       =element_text(face="bold", size=8),
+          axis.text.x      =element_text(angle=45, hjust=1),
+          panel.grid.minor =element_blank())
+
+  print(p)
+}
+```
+
+------------------------------------------------------------------------
+
+# Cell 14 — Numerical tables
+
+**What this does:** Compact numerical summary for each experiment — mean FDR and Power (%) for every (secondary value, method, q) combination. Useful for verifying figures and copying exact numbers into the report.
+
+```{r, results='asis'}
+for (exp_label in unique(plot_df$experiment)) {
+  df_exp <- subset(plot_df, experiment==exp_label)
+
+  tbl <- data.frame(
+    df_exp$sec_val,
+    df_exp$q,
+    as.character(df_exp$method),
+    round(df_exp$FDR   * 100, 1),
+    round(df_exp$Power * 100, 1)
+  )
+  colnames(tbl) <- c(unique(df_exp$sec_name), "q",
+                     "Method", "FDR (%)", "Power (%)")
+
+  cat(sprintf("\n\n### Experiment %s\n\n", exp_label))
+  print(knitr::kable(tbl, row.names=FALSE,
+    caption=sprintf("Experiment %s — %d trials per grid point.",
+                    exp_label, N_TRIALS)))
+}
+```
