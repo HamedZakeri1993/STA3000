@@ -59,23 +59,6 @@ d <- readRDS("expA_results.rds")
 
 ---
 
-## 📝 Notes
-
-> **q variation is free.**
-> W statistics are computed once per trial. All q thresholds are applied
-> to the same W vector in microseconds — a 5-point q grid costs the same as a 1-point grid.
-
-> **KO = KO+ at high power or large k is expected.**
-> The +1 correction in the Knockoff+ threshold is negligible when the
-> number of selections is large. This is not a construction failure.
-
-> **Warnings at rho ≥ 0.8 are non-fatal.**
-> `create.fixed` falls back to the equivariant construction (Section 2.1),
-> which also carries a valid FDR guarantee.
-
-> **BHq power collapse at high correlation is a finding, not an artefact.**
-> OLS z-scores under AR(1) correlation violate BHq's independence assumption,
-> causing extreme conservatism.
 
 ---
 
