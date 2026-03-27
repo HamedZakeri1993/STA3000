@@ -1,0 +1,696 @@
+# Overview
+
+## Motivation
+
+Barber & Candès (2015) study each design factor: feature correlation $\rho$, signal amplitude $A$, and sparsity $k$ **one at a time**, always holding the other two at comfortable baseline values ($k=30$, $A=3.5$, $\rho=0$). This leaves an important question unanswered: **what happens when two stress factors are active simultaneously?**
+
+This document runs three **joint stress-test experiments**:
+
+| Experiment | Dimension 1 | Dimension 2 | Fixed | Core question |
+|---------------|---------------|---------------|---------------|---------------|
+| A | Correlation $\rho$ | Amplitude $A$ | $k=30$ | Double attack on construction and detection |
+| B | Sparsity $k$ | Amplitude $A$ | $\rho=0$ | Joint cost of density and weakness |
+| C | Sparsity $k$ | Correlation $\rho$ | $A=3.5$ | Dense correlated predictors |
+
+## Why these combinations matter
+
+**Experiment A (**$\rho \times A$) is the most important gap in the paper. High $\rho$ attacks the **knockoff construction** by forcing the $s_j$ values small, making knockoffs look too similar to the originals. Low $A$ attacks **signal detection** by weakening the $W_j$ statistics for true signals. These are independent stresses on the same quantity; the gap between signal and null $W_j$ values, so their joint effect can be far worse than either alone.
+
+**Experiment B (**$k \times A$) tests whether the power degradation from many weak signals is worse than the sum of the individual marginal effects.
+
+**Experiment C (**$k \times \rho$) is the most practically relevant, it resembles real genomic data where predictors are both numerous and correlated.
+
+## How the three simulation cells are organised
+
+Cells 8, 9, 10 are fully independent. Run them in any order. Each saves to its own `.rds` file on completion.
+
+# Cell 1 — Packages
+
+Installs any missing packages and loads all required libraries. Run once at the start of every session.
+
+```{r}
+needed <- c("knockoff", "doParallel", "foreach", "ggplot2", "gridExtra")
+new_pk <- needed[!needed %in% rownames(installed.packages())]
+if (length(new_pk) > 0) install.packages(new_pk)
+
+library(knockoff)
+library(doParallel)
+library(foreach)
+library(ggplot2)
+library(gridExtra)
+
+print("All packages loaded.")
+```
+
+------------------------------------------------------------------------
+
+# Cell 2 — Settings
+
+Defines every constant shared across all experiments. **This is the only cell to edit when scaling up.**
+
+```{r}
+# ── Experiment grids ──────────────────────────────────────────────────────────
+RHO_GRID <- c(0, 0.3, 0.6, 0.8)      # feature correlation values
+AMP_GRID <- c(2.5, 3.0, 3.5, 4.5)    # signal amplitude values
+K_GRID   <- c(10, 30, 60, 100)        # sparsity (# true signals) values
+
+# ── Fixed nominal FDR level ───────────────────────────────────────────────────
+# Using the paper's q=0.20 throughout — not varying q here.
+NOMINAL_Q <- 0.20
+
+# ── Baseline values (used when a dimension is NOT being varied) ───────────────
+K_BASE   <- 30L   # k fixed in Experiments A and C
+AMP_BASE <- 3.5   # A fixed in Experiments B and C
+RHO_BASE <- 0     # rho fixed in Experiments A and B
+
+# ── Simulation constants ──────────────────────────────────────────────────────
+N_OBS     <- 3000L  # n: observations
+P_VARS    <- 1000L  # p: predictors
+N_TRIALS  <- 50L    # replications per grid point (increase to 200 for higher fidelity)
+N_WORKERS <- 7L     # cores: 7 out of 8 physical (1 kept free for OS)
+
+set.seed(2015L)
+
+cat(sprintf("rho grid : %s\n", paste(RHO_GRID, collapse=", ")))
+cat(sprintf("A grid   : %s\n", paste(AMP_GRID, collapse=", ")))
+cat(sprintf("k grid   : %s\n", paste(K_GRID,   collapse=", ")))
+cat(sprintf("q fixed  : %.2f\n", NOMINAL_Q))
+cat(sprintf("Trials   : %d per grid point\n", N_TRIALS))
+cat(sprintf("Workers  : %d / 8 cores\n", N_WORKERS))
+cat(sprintf("Est. time per experiment : ~%.1f hrs\n", 16*12/60))
+```
+
+------------------------------------------------------------------------
+
+# Cell 3 — Helper functions
+
+Defines four functions used by every experiment.
+
+```{r}
+# ── make_data ─────────────────────────────────────────────────────────────────
+# rho=0 : i.i.d. N(0,1) columns, normalised.
+# rho>0 : AR(1) rows from N(0, Sigma_rho), Sigma_rho[i,j] = rho^|i-j|,
+#          matching the correlation structure of Section 3.3.2 of the paper.
+make_data <- function(n, p, k, amplitude, rho=0) {
+
+  if (rho == 0) {
+    X <- matrix(rnorm(n * p), n, p)
+  } else {
+    idx   <- 0:(p-1)                         # Section 3.3.2 paper
+    Sigma <- rho^abs(outer(idx, idx, "-"))   # Toeplitz covariance
+    L     <- chol(Sigma)                     # Cholesky factorisation
+    X     <- matrix(rnorm(n * p), n, p) %*% L
+  }
+
+  # Normalise columns to unit L2 norm (Section 3.3.1 requirement)
+  X <- scale(X, center=FALSE, scale=sqrt(colSums(X^2)))
+  #This creates a sparse β with exactly k nonzero entries
+  #Each drawn from {−A,+A} with equal probability. From Section 3.3.1: 
+  active       <- sample.int(p, k)
+  beta         <- numeric(p)
+  beta[active] <- amplitude * sample(c(-1, 1), k, replace=TRUE)
+  y            <- drop(X %*% beta) + rnorm(n)
+
+  list(X=X, y=y, beta=beta)
+}
+
+# ── fdp_power ─────────────────────────────────────────────────────────────────
+# FDP   = false selections / max(1, total selections)
+# Power = true  selections / k
+# [[ ]] prevents R name mangling in c() output.
+fdp_power <- function(selected, beta, k) {
+  if (length(selected) == 0) return(c(fdp=0, power=0))
+  hits <- sum(beta[selected] != 0)
+  c(fdp   = (length(selected) - hits) / max(1, length(selected)),
+    power = hits / k)
+}
+
+# ── bhq_select ────────────────────────────────────────────────────────────────
+# Benjamini-Hochberg on OLS p-values. Valid because n=3000 > p=1000.
+bhq_select <- function(X, y, q) {
+  p      <- ncol(X)
+  fit    <- lm.fit(X, y)
+  sigma  <- sqrt(sum(fit$residuals^2) / (nrow(X) - p))
+  se     <- sigma * sqrt(diag(solve(crossprod(X))))
+  pvals  <- 2 * pt(abs(fit$coefficients / se),
+                   df=nrow(X)-p, lower.tail=FALSE)
+  ord    <- order(pvals)
+  k_star <- max(c(0L, which(pvals[ord] <= seq_len(p) * q / p)))
+  if (k_star == 0) return(integer(0))
+  sort(ord[seq_len(k_star)])
+}
+
+# ── run_one_trial ─────────────────────────────────────────────────────────────
+# Runs one complete trial. Knockoffs and W statistics are computed ONCE;
+# both thresholds (Knockoff offset=0, Knockoff+ offset=1) are applied to
+# the same W vector — essentially free since it is just comparisons.
+run_one_trial <- function(n, p, k, amplitude, rho, q) {
+
+  d <- make_data(n, p, k, amplitude, rho)
+
+  tryCatch({
+
+    # create.fixed returns a list with components X, Xk, y
+    # Xk is the knockoff matrix — extract it before passing to stat functions
+    ko_obj  <- suppressWarnings(create.fixed(d$X))
+    X_tilde <- ko_obj$Xk
+    # lambdasmax: the paper's original statistic (Section 2.3)
+    # W_j = max(lambda_j^X, lambda_j^Xk) * sign(lambda_j^X - lambda_j^Xk)
+    W <- stat.glmnet_lambdasmax(d$X, X_tilde, d$y)
+
+    sel_ko  <- which(W >= knockoff.threshold(W, fdr=q, offset=0))
+    sel_kop <- which(W >= knockoff.threshold(W, fdr=q, offset=1))
+    sel_bhq <- bhq_select(d$X, d$y, q)
+
+    m1 <- fdp_power(sel_ko,  d$beta, k)
+    m2 <- fdp_power(sel_kop, d$beta, k)
+    m3 <- fdp_power(sel_bhq, d$beta, k)
+
+    c(ko_fdp  = m1[["fdp"]],   ko_pow  = m1[["power"]],
+      kop_fdp = m2[["fdp"]],   kop_pow = m2[["power"]],
+      bhq_fdp = m3[["fdp"]],   bhq_pow = m3[["power"]])
+
+  }, error=function(e) rep(NA_real_, 6))
+}
+
+print("Helper functions defined.")
+```
+
+------------------------------------------------------------------------
+
+# Cell 4 — Single-trial test: Experiment A (rho x A)
+
+One trial at ($\rho=0.6$, $A=2.5$), moderate correlation with weak signal. The test only fails if all three methods return zero power, which would indicate a genuine construction failure.
+
+```{r}
+cat("=== Test A: rho=0.6, A=2.5 ===\n\n")
+set.seed(99)
+
+tA <- tryCatch(
+  run_one_trial(N_OBS, P_VARS, K_BASE, amplitude=2.5, rho=0.6, q=NOMINAL_Q),
+  error=function(e){ cat("FAILED:", conditionMessage(e), "\n"); NULL }
+)
+
+if (!is.null(tA) && !any(is.na(tA))) {
+  cat(sprintf("%-12s  FDR=%.3f  Power=%.3f\n", "Knockoff",  tA[["ko_fdp"]],  tA[["ko_pow"]]))
+  cat(sprintf("%-12s  FDR=%.3f  Power=%.3f\n", "Knockoff+", tA[["kop_fdp"]], tA[["kop_pow"]]))
+  cat(sprintf("%-12s  FDR=%.3f  Power=%.3f\n", "BHq",       tA[["bhq_fdp"]], tA[["bhq_pow"]]))
+  # Only flag as truly failed if every method selects nothing
+  if (tA[["ko_pow"]] == 0 && tA[["kop_pow"]] == 0 && tA[["bhq_pow"]] == 0) {
+    cat("\nAll methods have zero power — construction may have failed.\n")
+    cat("Test A FAILED — do not proceed.\n")
+  } else {
+    cat("\nTest A PASSED.\n")
+  }
+} else {
+  cat("Test A FAILED — share the error above.\n")
+}
+```
+
+------------------------------------------------------------------------
+
+# Cell 5 — Single-trial test: Experiment B (k x A)
+
+One trial at ($k=100$, $A=2.5$), many weak signals. KO=KO+ is expected here since with 100 signals the +1 correction is negligible.
+
+```{r}
+cat("=== Test B: k=100, A=2.5 ===\n\n")
+set.seed(42)
+
+tB <- tryCatch(
+  run_one_trial(N_OBS, P_VARS, k=100L, amplitude=2.5, rho=RHO_BASE, q=NOMINAL_Q),
+  error=function(e){ cat("FAILED:", conditionMessage(e), "\n"); NULL }
+)
+
+if (!is.null(tB) && !any(is.na(tB))) {
+  cat(sprintf("%-12s  FDR=%.3f  Power=%.3f\n", "Knockoff",  tB[["ko_fdp"]],  tB[["ko_pow"]]))
+  cat(sprintf("%-12s  FDR=%.3f  Power=%.3f\n", "Knockoff+", tB[["kop_fdp"]], tB[["kop_pow"]]))
+  cat(sprintf("%-12s  FDR=%.3f  Power=%.3f\n", "BHq",       tB[["bhq_fdp"]], tB[["bhq_pow"]]))
+  if (tB[["ko_pow"]] == 0 && tB[["kop_pow"]] == 0 && tB[["bhq_pow"]] == 0) {
+    cat("\nAll methods have zero power — construction may have failed.\n")
+    cat("Test B FAILED — do not proceed.\n")
+  } else {
+    cat("\nTest B PASSED.\n")
+  }
+} else {
+  cat("Test B FAILED — share the error above.\n")
+}
+```
+
+------------------------------------------------------------------------
+
+# Cell 6 — Single-trial test: Experiment C (k x rho)
+
+One trial at ($k=100$, $\rho=0.6$) — many correlated predictors. Most practically realistic stress test.
+
+```{r}
+cat("=== Test C: k=100, rho=0.6 ===\n\n")
+set.seed(42)
+
+tC <- tryCatch(
+  run_one_trial(N_OBS, P_VARS, k=100L, amplitude=AMP_BASE, rho=0.6, q=NOMINAL_Q),
+  error=function(e){ cat("FAILED:", conditionMessage(e), "\n"); NULL }
+)
+
+if (!is.null(tC) && !any(is.na(tC))) {
+  cat(sprintf("%-12s  FDR=%.3f  Power=%.3f\n", "Knockoff",  tC[["ko_fdp"]],  tC[["ko_pow"]]))
+  cat(sprintf("%-12s  FDR=%.3f  Power=%.3f\n", "Knockoff+", tC[["kop_fdp"]], tC[["kop_pow"]]))
+  cat(sprintf("%-12s  FDR=%.3f  Power=%.3f\n", "BHq",       tC[["bhq_fdp"]], tC[["bhq_pow"]]))
+  if (tC[["ko_pow"]] == 0 && tC[["kop_pow"]] == 0 && tC[["bhq_pow"]] == 0) {
+    cat("\nAll methods have zero power — construction may have failed.\n")
+    cat("Test C FAILED — do not proceed.\n")
+  } else {
+    cat("\nTest C PASSED.\n")
+  }
+} else {
+  cat("Test C FAILED — share the error above.\n")
+}
+```
+
+------------------------------------------------------------------------
+
+# Cell 7 — Structure check (16 grid points, 1 trial each)
+
+Loops over all 16 cells of Experiment A using one trial each and no parallelism. Confirms the loop structure and parameter routing are correct before committing to a 3-hour parallel run.
+
+The check passes if all 16 cells complete with no NAs.
+
+```{r}
+cat("=== Structure check: Experiment A, 1 trial per cell ===\n\n")
+
+struct_res <- matrix(list(), nrow=length(RHO_GRID), ncol=length(AMP_GRID))
+
+for (i in seq_along(RHO_GRID)) {
+  for (j in seq_along(AMP_GRID)) {
+
+    res <- tryCatch(
+      run_one_trial(N_OBS, P_VARS, K_BASE,
+                    amplitude=AMP_GRID[j], rho=RHO_GRID[i],
+                    q=NOMINAL_Q),
+      error=function(e){
+        cat(sprintf("FAILED rho=%.1f A=%.1f: %s\n",
+                    RHO_GRID[i], AMP_GRID[j], conditionMessage(e)))
+        NULL
+      }
+    )
+
+    struct_res[[i,j]] <- res
+
+    # Note cells where KO=KO+ for information only — not a failure criterion
+    ko_kop_same <- !is.null(res) &&
+                   res[["ko_fdp"]] == res[["kop_fdp"]] &&
+                   res[["ko_pow"]] == res[["kop_pow"]]
+
+    cat(sprintf(
+      "rho=%.1f A=%.1f  KO fdr=%.3f pow=%.3f | KO+ fdr=%.3f pow=%.3f | BHq fdr=%.3f pow=%.3f%s\n",
+      RHO_GRID[i], AMP_GRID[j],
+      ifelse(is.null(res), NA, res[["ko_fdp"]]),
+      ifelse(is.null(res), NA, res[["ko_pow"]]),
+      ifelse(is.null(res), NA, res[["kop_fdp"]]),
+      ifelse(is.null(res), NA, res[["kop_pow"]]),
+      ifelse(is.null(res), NA, res[["bhq_fdp"]]),
+      ifelse(is.null(res), NA, res[["bhq_pow"]]),
+      ifelse(ko_kop_same, "  [KO=KO+: expected at high power/k]", "")))
+  }
+}
+
+# ── Gate: only fail if cells are missing or contain NAs ──────────────────────
+# KO=KO+ in some cells is mathematically expected — not a failure criterion.
+# Warnings at rho=0.9 are a known limitation — not a failure criterion.
+n_ok <- sum(!sapply(struct_res, is.null))
+n_na <- sum(sapply(struct_res, function(r) !is.null(r) && any(is.na(r))))
+
+cat(sprintf("\nCells completed : %d / 16\n", n_ok))
+cat(sprintf("Cells with NAs  : %d\n",        n_na))
+
+if (n_ok == 16 && n_na == 0) {
+  cat("\nSTRUCTURE CHECK PASSED — safe to run Cells 8, 9, 10.\n")
+} else {
+  cat("\nSTRUCTURE CHECK FAILED — some cells did not complete or returned NAs.\n")
+  cat("Share the output above to diagnose.\n")
+}
+```
+
+------------------------------------------------------------------------
+
+# Cell 8 — Simulation: Experiment A (rho × A)
+
+Full 4×4 simulation, correlation crossed with amplitude, $k=30$ fixed. The most important experiment: simultaneously stresses knockoff construction (high $\rho$) and signal detection (low $A$).
+
+Expected runtime: **\~5 hrs.** Saved to `expA_results.rds` on completion.
+
+```{r}
+library(knockoff); library(doParallel); library(foreach)
+
+cl <- makeCluster(N_WORKERS)
+registerDoParallel(cl)
+
+cat("=== Experiment A: rho x A  [fixed: k=30] ===\n")
+cat(sprintf("rho grid : %s\n", paste(RHO_GRID, collapse=", ")))
+cat(sprintf("A grid   : %s\n", paste(AMP_GRID, collapse=", ")))
+cat(sprintf("Trials   : %d | Workers: %d\n\n", N_TRIALS, N_WORKERS))
+
+resA      <- matrix(list(), nrow=length(RHO_GRID), ncol=length(AMP_GRID))
+time_log  <- numeric(0)
+exp_start <- proc.time()["elapsed"]
+
+for (i in seq_along(RHO_GRID)) {
+  for (j in seq_along(AMP_GRID)) {
+
+    rho <- RHO_GRID[i]
+    amp <- AMP_GRID[j]
+    t0  <- proc.time()["elapsed"]
+
+    raw <- foreach(
+      trial     = seq_len(N_TRIALS),
+      .combine  = "rbind",
+      .packages = "knockoff",
+      .export   = c("run_one_trial","make_data","fdp_power",
+                    "bhq_select","N_OBS","P_VARS","NOMINAL_Q")
+    ) %dopar% {
+      run_one_trial(N_OBS, P_VARS, k=30L,
+                    amplitude=amp, rho=rho, q=NOMINAL_Q)
+    }
+
+    clean          <- na.omit(raw)
+    n_failed       <- N_TRIALS - nrow(clean)
+    resA[[i,j]]    <- colMeans(clean)
+
+    secs     <- proc.time()["elapsed"] - t0
+    time_log <- c(time_log, secs)
+    pts_done <- (i-1)*length(AMP_GRID) + j
+    left_min <- (mean(time_log) * (16 - pts_done)) / 60
+    tot_min  <- (proc.time()["elapsed"] - exp_start) / 60
+
+    cat(sprintf(
+      "rho=%.1f A=%.1f [%d/16]  %.0fs  elapsed=%.1fmin  left=%.1fmin  failed=%d/%d\n",
+      rho, amp, pts_done, secs, tot_min, left_min, n_failed, N_TRIALS))
+  }
+}
+
+stopCluster(cl)
+saveRDS(list(results=resA, rho_grid=RHO_GRID, amp_grid=AMP_GRID,
+             k=K_BASE, q=NOMINAL_Q, n_trials=N_TRIALS),
+        "expA_results.rds")
+
+cat(sprintf("\nExp A done. Time: %.1f hrs. Saved to expA_results.rds\n",
+            (proc.time()["elapsed"] - exp_start) / 3600))
+```
+
+------------------------------------------------------------------------
+
+# Cell 9 — Simulation: Experiment B (k × A)
+
+Full 4×4 simulation, sparsity crossed with amplitude, $\rho=0$ fixed. Tests whether joint degradation from many weak signals is worse than the sum of the individual marginal effects.
+
+Expected runtime: **\~5 hrs.** Saved to `expB_results.rds` on completion.
+
+```{r}
+library(knockoff); library(doParallel); library(foreach)
+
+cl <- makeCluster(N_WORKERS)
+registerDoParallel(cl)
+
+cat("=== Experiment B: k x A  [fixed: rho=0] ===\n")
+cat(sprintf("k grid : %s\n", paste(K_GRID,   collapse=", ")))
+cat(sprintf("A grid : %s\n", paste(AMP_GRID, collapse=", ")))
+cat(sprintf("Trials : %d | Workers: %d\n\n", N_TRIALS, N_WORKERS))
+
+resB      <- matrix(list(), nrow=length(K_GRID), ncol=length(AMP_GRID))
+time_log  <- numeric(0)
+exp_start <- proc.time()["elapsed"]
+
+for (i in seq_along(K_GRID)) {
+  for (j in seq_along(AMP_GRID)) {
+
+    k   <- K_GRID[i]
+    amp <- AMP_GRID[j]
+    t0  <- proc.time()["elapsed"]
+
+    raw <- foreach(
+      trial     = seq_len(N_TRIALS),
+      .combine  = "rbind",
+      .packages = "knockoff",
+      .export   = c("run_one_trial","make_data","fdp_power",
+                    "bhq_select","N_OBS","P_VARS","NOMINAL_Q")
+    ) %dopar% {
+      run_one_trial(N_OBS, P_VARS, k=as.integer(k),
+                    amplitude=amp, rho=0, q=NOMINAL_Q)
+    }
+
+    clean          <- na.omit(raw)
+    n_failed       <- N_TRIALS - nrow(clean)
+    resB[[i,j]]    <- colMeans(clean)
+
+    secs     <- proc.time()["elapsed"] - t0
+    time_log <- c(time_log, secs)
+    pts_done <- (i-1)*length(AMP_GRID) + j
+    left_min <- (mean(time_log) * (16 - pts_done)) / 60
+    tot_min  <- (proc.time()["elapsed"] - exp_start) / 60
+
+    cat(sprintf(
+      "k=%3d A=%.1f [%d/16]  %.0fs  elapsed=%.1fmin  left=%.1fmin  failed=%d/%d\n",
+      k, amp, pts_done, secs, tot_min, left_min, n_failed, N_TRIALS))
+  }
+}
+
+stopCluster(cl)
+saveRDS(list(results=resB, k_grid=K_GRID, amp_grid=AMP_GRID,
+             rho=RHO_BASE, q=NOMINAL_Q, n_trials=N_TRIALS),
+        "expB_results.rds")
+
+cat(sprintf("\nExp B done. Time: %.1f hrs. Saved to expB_results.rds\n",
+            (proc.time()["elapsed"] - exp_start) / 3600))
+```
+
+------------------------------------------------------------------------
+
+# Cell 10 — Simulation: Experiment C (k × rho)
+
+**What this does:** Full 4×4 simulation, sparsity crossed with correlation, $A=3.5$ fixed. The most practically relevant setting, resembling dense correlated genomic data.
+
+Expected runtime: **\~5 hrs.** Saved to `expC_results.rds` on completion.
+
+```{r}
+library(knockoff); library(doParallel); library(foreach)
+
+cl <- makeCluster(N_WORKERS)
+registerDoParallel(cl)
+
+cat("=== Experiment C: k x rho  [fixed: A=3.5] ===\n")
+cat(sprintf("k   grid : %s\n", paste(K_GRID,   collapse=", ")))
+cat(sprintf("rho grid : %s\n", paste(RHO_GRID, collapse=", ")))
+cat(sprintf("Trials   : %d | Workers: %d\n\n", N_TRIALS, N_WORKERS))
+
+resC      <- matrix(list(), nrow=length(K_GRID), ncol=length(RHO_GRID))
+time_log  <- numeric(0)
+exp_start <- proc.time()["elapsed"]
+
+for (i in seq_along(K_GRID)) {
+  for (j in seq_along(RHO_GRID)) {
+
+    k   <- K_GRID[i]
+    rho <- RHO_GRID[j]
+    t0  <- proc.time()["elapsed"]
+
+    raw <- foreach(
+      trial     = seq_len(N_TRIALS),
+      .combine  = "rbind",
+      .packages = "knockoff",
+      .export   = c("run_one_trial","make_data","fdp_power",
+                    "bhq_select","N_OBS","P_VARS","NOMINAL_Q")
+    ) %dopar% {
+      run_one_trial(N_OBS, P_VARS, k=as.integer(k),
+                    amplitude=3.5, rho=rho, q=NOMINAL_Q)
+    }
+
+    clean          <- na.omit(raw)
+    n_failed       <- N_TRIALS - nrow(clean)
+    resC[[i,j]]    <- colMeans(clean)
+
+    secs     <- proc.time()["elapsed"] - t0
+    time_log <- c(time_log, secs)
+    pts_done <- (i-1)*length(RHO_GRID) + j
+    left_min <- (mean(time_log) * (16 - pts_done)) / 60
+    tot_min  <- (proc.time()["elapsed"] - exp_start) / 60
+
+    cat(sprintf(
+      "k=%3d rho=%.1f [%d/16]  %.0fs  elapsed=%.1fmin  left=%.1fmin  failed=%d/%d\n",
+      k, rho, pts_done, secs, tot_min, left_min, n_failed, N_TRIALS))
+  }
+}
+
+stopCluster(cl)
+saveRDS(list(results=resC, k_grid=K_GRID, rho_grid=RHO_GRID,
+             amplitude=AMP_BASE, q=NOMINAL_Q, n_trials=N_TRIALS),
+        "expC_results.rds")
+
+cat(sprintf("\nExp C done. Time: %.1f hrs. Saved to expC_results.rds\n",
+            (proc.time()["elapsed"] - exp_start) / 3600))
+```
+
+------------------------------------------------------------------------
+
+# Cell 11 — Reshape results for plotting
+
+Loads whichever experiment files exist and converts them into a single tidy data frame. Can be run after just one experiment.
+
+To reload after closing the session just run this cell, the `file.exists()` checks handle loading whatever is available automatically.
+
+```{r}
+plot_rows <- list()
+
+if (file.exists("expA_results.rds")) {
+  d <- readRDS("expA_results.rds")
+  for (i in seq_along(d$rho_grid)) {
+    for (j in seq_along(d$amp_grid)) {
+      r <- d$results[[i,j]]
+      for (m in c("ko","kop","bhq")) {
+        plot_rows[[length(plot_rows)+1]] <- data.frame(
+          experiment="A: rho x A",
+          dim1_name="rho", dim1_val=d$rho_grid[i],
+          dim2_name="A",   dim2_val=d$amp_grid[j],
+          method=c(ko="Knockoff",kop="Knockoff+",bhq="BHq")[m],
+          FDR=r[[paste0(m,"_fdp")]],
+          Power=r[[paste0(m,"_pow")]],
+          stringsAsFactors=FALSE)
+      }
+    }
+  }
+  cat("Loaded expA_results.rds\n")
+}
+
+if (file.exists("expB_results.rds")) {
+  d <- readRDS("expB_results.rds")
+  for (i in seq_along(d$k_grid)) {
+    for (j in seq_along(d$amp_grid)) {
+      r <- d$results[[i,j]]
+      for (m in c("ko","kop","bhq")) {
+        plot_rows[[length(plot_rows)+1]] <- data.frame(
+          experiment="B: k x A",
+          dim1_name="k", dim1_val=d$k_grid[i],
+          dim2_name="A", dim2_val=d$amp_grid[j],
+          method=c(ko="Knockoff",kop="Knockoff+",bhq="BHq")[m],
+          FDR=r[[paste0(m,"_fdp")]],
+          Power=r[[paste0(m,"_pow")]],
+          stringsAsFactors=FALSE)
+      }
+    }
+  }
+  cat("Loaded expB_results.rds\n")
+}
+
+if (file.exists("expC_results.rds")) {
+  d <- readRDS("expC_results.rds")
+  for (i in seq_along(d$k_grid)) {
+    for (j in seq_along(d$rho_grid)) {
+      r <- d$results[[i,j]]
+      for (m in c("ko","kop","bhq")) {
+        plot_rows[[length(plot_rows)+1]] <- data.frame(
+          experiment="C: k x rho",
+          dim1_name="k",   dim1_val=d$k_grid[i],
+          dim2_name="rho", dim2_val=d$rho_grid[j],
+          method=c(ko="Knockoff",kop="Knockoff+",bhq="BHq")[m],
+          FDR=r[[paste0(m,"_fdp")]],
+          Power=r[[paste0(m,"_pow")]],
+          stringsAsFactors=FALSE)
+      }
+    }
+  }
+  cat("Loaded expC_results.rds\n")
+}
+
+plot_df        <- do.call(rbind, plot_rows)
+plot_df$method <- factor(plot_df$method,
+                          levels=c("Knockoff","Knockoff+","BHq"))
+
+cat(sprintf("\nTidy data frame: %d rows x %d cols\n",
+            nrow(plot_df), ncol(plot_df)))
+```
+
+------------------------------------------------------------------------
+
+# Cell 12 — Heatmaps figures
+
+For each available experiment, produces paired heatmaps, FDR on top, Power on bottom, with one panel per method. The value is printed inside each cell. A black border marks cells where FDR exceeds the nominal level 0.20, making it immediately clear where FDR control breaks down.
+
+```{r, fig.width=12, fig.height=8}
+for (exp_label in unique(plot_df$experiment)) {
+
+  df_exp <- subset(plot_df, experiment==exp_label)
+  dim1   <- unique(df_exp$dim1_name)
+  dim2   <- unique(df_exp$dim2_name)
+
+  make_heatmap <- function(metric, lo, hi) {
+    df_exp$value <- df_exp[[metric]]
+
+    # Adaptive text colour: white on dark cells, dark grey on light cells.
+    # Normalise value to 0-1 so threshold works across different value ranges.
+    vmin <- min(df_exp$value, na.rm=TRUE)
+    vmax <- max(df_exp$value, na.rm=TRUE)
+    df_exp$text_col <- ifelse(
+      (df_exp$value - vmin) / max(vmax - vmin, 1e-9) > 0.45,
+      "white", "grey20"
+    )
+
+    ggplot(df_exp,
+           aes(x=factor(dim2_val), y=factor(dim1_val), fill=value)) +
+      geom_tile(colour="white", linewidth=0.8) +
+      geom_text(aes(label=sprintf("%.2f", value), colour=text_col),
+                size=3.2, fontface="bold") +
+      scale_colour_identity() +
+      # Black border on cells where FDR exceeds nominal level
+      { if (metric=="FDR")
+          geom_tile(data=subset(df_exp, value > NOMINAL_Q),
+                    colour="black", linewidth=1.2, fill=NA)
+        else list() } +
+      facet_wrap(~method, nrow=1) +
+      scale_fill_gradient(low=lo, high=hi,
+                          labels=scales::percent_format(accuracy=1),
+                          name=metric) +
+      labs(subtitle=metric, x=dim2, y=dim1) +
+      theme_bw(base_size=11) +
+      theme(strip.text      = element_text(face="bold", size=10),
+            panel.grid      = element_blank(),
+            legend.position = "right",
+            axis.text       = element_text(size=10))
+  }
+
+  p_fdr <- make_heatmap("FDR",   lo="#FFF5F0", hi="#A32D2D")
+  p_pow <- make_heatmap("Power", lo="#EAF3DE", hi="#27500A")
+
+  grid.arrange(
+    p_fdr, p_pow, nrow=2,
+    top=grid::textGrob(
+      sprintf("%s  |  q=%.2f  |  %d trials per cell",
+              exp_label, NOMINAL_Q, N_TRIALS),
+      gp=grid::gpar(fontsize=13, fontface="bold")))
+}
+```
+
+------------------------------------------------------------------------
+
+# Cell 13 — Numerical tables
+
+Compact numerical summary for each experiment — mean FDR and Power (%) per cell. Useful for verifying figures and copying numbers into the report.
+
+```{r, results='asis'}
+for (exp_label in unique(plot_df$experiment)) {
+  df_exp <- subset(plot_df, experiment==exp_label)
+
+  tbl <- data.frame(
+    df_exp$dim1_val,
+    df_exp$dim2_val,
+    as.character(df_exp$method),
+    round(df_exp$FDR   * 100, 1),
+    round(df_exp$Power * 100, 1)
+  )
+  colnames(tbl) <- c(unique(df_exp$dim1_name), unique(df_exp$dim2_name),
+                     "Method", "FDR (%)", "Power (%)")
+
+  cat(sprintf("\n\n### %s\n\n", exp_label))
+  print(knitr::kable(tbl, row.names=FALSE,
+    caption=sprintf("%s — %d trials per cell, q=%.2f",
+                    exp_label, N_TRIALS, NOMINAL_Q)))
+}
+```
